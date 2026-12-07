@@ -70,6 +70,38 @@ for(const [name,engine] of [['Chromium',chromium],['WebKit',webkit]]){
   await page.setViewportSize({width:1280,height:800});await page.evaluate(()=>{window.__width=1920;window.__height=1080;window.__hud.render()});
   await page.locator('[data-stream-quality-hud]').evaluate(h=>h.shadowRoot.querySelector('summary').focus());await page.keyboard.press('Enter');
   check(name+' keyboard opens technical disclosure',await page.evaluate(()=>document.querySelector('[data-stream-quality-hud]').shadowRoot.querySelector('details').open));
+  // Host-page document/body handlers calling preventDefault() on click/keydown (e.g. Fawesome) must not block Technical details.
+  await page.evaluate(()=>{
+    document.querySelector('[data-stream-quality-hud]').shadowRoot.querySelector('details').open=false;
+    window.__hostClicks=0;
+    window.__hostBubble=e=>{window.__hostClicks++;e.preventDefault();e.stopPropagation();};
+    document.addEventListener('click',window.__hostBubble);
+    document.addEventListener('keydown',window.__hostBubble);
+  });
+  const sumPt=await page.evaluate(()=>{const r=document.querySelector('[data-stream-quality-hud]').shadowRoot.querySelector('summary').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};});
+  await page.mouse.click(sumPt.x,sumPt.y);
+  const bubbleClickOk=await page.evaluate(()=>document.querySelector('[data-stream-quality-hud]').shadowRoot.querySelector('details').open&&window.__hostClicks===0);
+  await page.evaluate(()=>document.querySelector('[data-stream-quality-hud]').shadowRoot.querySelector('summary').focus());
+  await page.keyboard.press('Enter');
+  const bubbleKeyOk=await page.evaluate(()=>!document.querySelector('[data-stream-quality-hud]').shadowRoot.querySelector('details').open);
+  await page.evaluate(()=>{
+    document.removeEventListener('click',window.__hostBubble);
+    document.removeEventListener('keydown',window.__hostBubble);
+    window.__hostCapture=e=>{e.preventDefault();};
+    document.addEventListener('click',window.__hostCapture,true);
+    document.addEventListener('keydown',window.__hostCapture,true);
+  });
+  await page.mouse.click(sumPt.x,sumPt.y);
+  const capClickOk=await page.evaluate(()=>document.querySelector('[data-stream-quality-hud]').shadowRoot.querySelector('details').open);
+  await page.evaluate(()=>document.querySelector('[data-stream-quality-hud]').shadowRoot.querySelector('summary').focus());
+  await page.keyboard.press('Enter');
+  const capKeyOk=await page.evaluate(()=>!document.querySelector('[data-stream-quality-hud]').shadowRoot.querySelector('details').open);
+  await page.evaluate(()=>{
+    document.removeEventListener('click',window.__hostCapture,true);
+    document.removeEventListener('keydown',window.__hostCapture,true);
+    document.querySelector('[data-stream-quality-hud]').shadowRoot.querySelector('details').open=true;
+  });
+  check(name+' host preventDefault on click/keydown (bubble and capture) cannot block Technical details',bubbleClickOk&&bubbleKeyOk&&capClickOk&&capKeyOk);
   const text=await page.evaluate(()=>document.querySelector('[data-stream-quality-hud]').shadowRoot.querySelector('.det').innerText);
   check(name+' no stale/blank diagnostics or Orion footnote',!/nothing to show|measuring…|Orion|^—$/m.test(text));
   await page.locator('[data-stream-quality-hud]').screenshot({path:out+'/'+name.toLowerCase()+'-details.png'});

@@ -6,7 +6,7 @@
   var QUEUE_CAP = 600;
   var QUEUE_BYTES = 3 * 1024 * 1024;
   var PIN_CAP = 16;
-  var VERSION = '1.13.1';
+  var VERSION = '1.14.0';
 
   function u32(b, o) {
     return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;

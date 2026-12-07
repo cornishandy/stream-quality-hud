@@ -16,6 +16,8 @@
   'use strict';
   if (window.__streamQualityHud) return;
   window.__streamQualityHud = true;
+  // Per-install token injected only into the local Safari userscript copy (never committed to git).
+  const SQH_DISPLAY_TOKEN = '';
 
   const VIDEO_CODEC = /^(avc[13]|hvc1|hev1|dvh1|dvhe|dva1|dvav|dav1|vp0?9|vp8|av01|vvc1|vvi1)/i;
   const AUDIO_CODEC = /^(mp4a|ac-3|ec-3|ac-4|opus|flac|alac|dts[a-z]|mhm1|mha1)/i;
@@ -1111,6 +1113,304 @@
     if (location.protocol === 'http:') fetch(url).then((r) => r.text()).then(take).catch(() => {});
   }
 
+  // ---------- automatic display refresh matching ----------
+
+  const refreshPlayerId = (() => {
+    try { if (typeof crypto !== 'undefined' && crypto.randomUUID) return 'p-' + crypto.randomUUID(); } catch (e) {}
+    return 'p-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  })();
+  let refreshDisabled = false;
+  let refreshChromeReady = false;
+  let refreshChromeChecked = false;
+  let refreshInteracted = false;
+  let refreshLastState = '';
+  let refreshLastSentAt = 0;
+  let refreshLastFps = 0;
+  let refreshStatus = null;
+  let refreshStatusAt = 0;
+
+  // Dedicated clean rVFC cadence ring for refresh matching (works even when the HUD pill is hidden).
+  const rfSamples = []; // { n: presentedFrames, m: mediaTime }
+  let rfVideo = null, rfCbId = null, rfSrc = '';
+
+  function resetRfSamples() { rfSamples.length = 0; }
+
+  function detachRfVideo() {
+    if (rfVideo && rfCbId != null && rfVideo.cancelVideoFrameCallback) {
+      try { rfVideo.cancelVideoFrameCallback(rfCbId); } catch (e) {}
+    }
+    rfVideo = null;
+    rfCbId = null;
+    rfSrc = '';
+    resetRfSamples();
+  }
+
+  function attachRfVideo(video) {
+    if (!video || !video.requestVideoFrameCallback) return;
+    if (rfVideo === video) {
+      if ((video.currentSrc || '') !== rfSrc) {
+        rfSrc = video.currentSrc || '';
+        resetRfSamples();
+      }
+      return;
+    }
+    detachRfVideo();
+    rfVideo = video;
+    rfSrc = video.currentSrc || '';
+    const onFrame = (now, meta) => {
+      if (rfVideo !== video) return;
+      if (!video.paused && !video.ended && Math.abs((video.playbackRate || 1) - 1) <= 0.001 && meta && Number.isFinite(meta.mediaTime) && Number.isFinite(meta.presentedFrames)) {
+        const prev = rfSamples.length ? rfSamples[rfSamples.length - 1] : null;
+        if (prev) {
+          const dm = meta.mediaTime - prev.m;
+          const dn = meta.presentedFrames - prev.n;
+          // Discard seeks, stalls, or large jumps so ΔpresentedFrames / ΔmediaTime stays uncorrupted.
+          if (dm <= 0 || dm > 0.25 || dn <= 0 || dn > 4) rfSamples.length = 0;
+        }
+        rfSamples.push({ n: meta.presentedFrames, m: meta.mediaTime });
+        if (rfSamples.length > 180) rfSamples.shift();
+      }
+      rfCbId = video.requestVideoFrameCallback(onFrame);
+    };
+    rfCbId = video.requestVideoFrameCallback(onFrame);
+  }
+
+  function estimateRfFps() {
+    if (rfSamples.length < 36) return null;
+    const first = rfSamples[0], last = rfSamples[rfSamples.length - 1];
+    const dmTotal = last.m - first.m;
+    const dnTotal = last.n - first.n;
+    if (dmTotal < 1.5 || dnTotal < 36) return null;
+    const dts = [];
+    for (let i = 1; i < rfSamples.length; i++) {
+      const dm = rfSamples[i].m - rfSamples[i - 1].m;
+      const dn = rfSamples[i].n - rfSamples[i - 1].n;
+      if (dm > 0 && dn > 0 && dn <= 2) dts.push(dm / dn);
+    }
+    if (dts.length < 24) return null;
+    dts.sort((a, b) => a - b);
+    const med = dts[dts.length >> 1];
+    const q1 = dts[dts.length >> 2];
+    const q3 = dts[(dts.length * 3) >> 2];
+    if (!(med > 0) || (q3 - q1) / med > 0.10) return null;
+    const fpsMed = 1 / med;
+    // Correct quotient: ΔpresentedFrames / ΔmediaTime, cross-checked against per-frame median.
+    const fpsSpan = dnTotal / dmTotal;
+    if (Math.abs(fpsSpan - fpsMed) / fpsMed > 0.03) return null;
+    const exactMeta = dnTotal >= 120 && dmTotal >= 4.5 && (q3 - q1) / med < 0.015;
+    return { fps: fpsSpan, exactMeta };
+  }
+
+  function detectVideoFps(video) {
+    if (!video || !video.videoWidth || !video.videoHeight) return null;
+    const cfg = trackConfig(video);
+    if (cfg && Number.isFinite(cfg.framerate) && cfg.framerate > 0) {
+      return { fps: cfg.framerate, exactMeta: true };
+    }
+    const found = chooseLadder(video, video.videoWidth, video.videoHeight);
+    if (found && found.state === 'ok' && found.ladder) {
+      const playing = found.ladder.variants.filter((v) => near(v, video.videoWidth, video.videoHeight));
+      const exact = found.entry ? playing.filter((v) => matches(v, found.entry)) : [];
+      if (exact.length === 1 && Number.isFinite(exact[0].fps) && exact[0].fps > 0) {
+        return { fps: exact[0].fps, exactMeta: true };
+      }
+      if (playing.length && playing.every((v) => Number.isFinite(v.fps) && v.fps > 0 && v.fps === playing[0].fps)) {
+        return { fps: playing[0].fps, exactMeta: true };
+      }
+    }
+    const mv = measureView(video);
+    if (mv && mv.frames >= 24 && Number.isFinite(mv.fps) && mv.fps > 0) {
+      return { fps: mv.fps, exactMeta: true };
+    }
+    return estimateRfFps();
+  }
+
+  function ensureChromeDisplayBridge(onReady) {
+    if (SQH_DISPLAY_TOKEN || refreshDisabled || refreshChromeReady || refreshChromeChecked) return;
+    if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) return;
+    refreshChromeChecked = true;
+    try {
+      chrome.runtime.sendMessage({ type: 'sqhud-display-enabled' }, (res) => {
+        void chrome.runtime.lastError;
+        if (res && res.enabled) {
+          refreshChromeReady = true;
+          if (onReady) onReady();
+        } else {
+          refreshDisabled = true;
+        }
+      });
+    } catch (e) {
+      refreshDisabled = true;
+    }
+  }
+
+  function displayBridgeAvailable() {
+    if (refreshDisabled) return false;
+    if (SQH_DISPLAY_TOKEN && (typeof GM_xmlhttpRequest === 'function' || (typeof GM !== 'undefined' && GM && typeof GM.xmlHttpRequest === 'function'))) return true;
+    if (refreshChromeReady && typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id) return true;
+    return false;
+  }
+
+  function displayCall(method, reqPath, body, cb) {
+    if (!displayBridgeAvailable()) {
+      if (cb) cb(null);
+      return;
+    }
+    const done = (res) => {
+      if (res && res.unconfigured) refreshDisabled = true;
+      if (cb) cb(res);
+    };
+    if (SQH_DISPLAY_TOKEN) {
+      const headers = { 'X-SQHUD-Token': SQH_DISPLAY_TOKEN };
+      const opts = {
+        method,
+        url: CARD_BOX + reqPath,
+        headers,
+        onload: (res) => {
+          let data = null;
+          try { data = JSON.parse(res && (res.responseText || res.response || '')); } catch (e) {}
+          done({ ok: res && res.status >= 200 && res.status < 300, status: res ? res.status : 0, data });
+        },
+        onerror: () => done({ ok: false }),
+      };
+      if (method === 'POST') {
+        headers['Content-Type'] = 'application/json';
+        opts.data = JSON.stringify(body || {});
+      }
+      if (gmRequest(opts)) return;
+    }
+    try {
+      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id) {
+        chrome.runtime.sendMessage({ type: 'sqhud-display-call', method, path: reqPath, body }, (res) => {
+          void chrome.runtime.lastError;
+          done(res || { ok: false });
+        });
+        return;
+      }
+    } catch (e) {}
+    done({ ok: false });
+  }
+
+  function windowMetrics() {
+    let sx = null, sy = null, ow = null, oh = null, sw = null, sh = null;
+    try {
+      sx = Number.isFinite(window.screenX) ? window.screenX : (Number.isFinite(window.screenLeft) ? window.screenLeft : null);
+      sy = Number.isFinite(window.screenY) ? window.screenY : (Number.isFinite(window.screenTop) ? window.screenTop : null);
+      ow = Number.isFinite(window.outerWidth) ? window.outerWidth : null;
+      oh = Number.isFinite(window.outerHeight) ? window.outerHeight : null;
+      sw = window.screen && Number.isFinite(window.screen.width) ? window.screen.width : null;
+      sh = window.screen && Number.isFinite(window.screen.height) ? window.screen.height : null;
+    } catch (e) {}
+    return { screenX: sx, screenY: sy, outerWidth: ow, outerHeight: oh, screenWidth: sw, screenHeight: sh };
+  }
+
+  function isFullscreenVideo(video) {
+    const fs = document.fullscreenElement || document.webkitFullscreenElement;
+    return Boolean((fs && (fs === video || fs.contains(video))) || (video && video.webkitDisplayingFullscreen));
+  }
+
+  function refreshCandidateVideo() {
+    if (document.hidden) return null;
+    const video = mainVideo();
+    if (!video || !video.videoWidth || !video.videoHeight) return null;
+    if (video.videoWidth < 480 || video.videoHeight < 270) return null;
+    const fs = isFullscreenVideo(video);
+    const rect = video.getBoundingClientRect();
+    if (!fs && (rect.width < 300 || rect.height < 168)) return null;
+    return video;
+  }
+
+  function pullDisplayStatus(force) {
+    if (!displayBridgeAvailable()) {
+      ensureChromeDisplayBridge(() => pullDisplayStatus(true));
+      return;
+    }
+    const now = Date.now();
+    if (!force && now - refreshStatusAt < 3000) return;
+    refreshStatusAt = now;
+    displayCall('GET', '/display/status?playerId=' + encodeURIComponent(refreshPlayerId), null, (res) => {
+      if (res && res.ok && res.data && res.data.ok) {
+        refreshStatus = res.data;
+        if (panelOpen && host && host.isConnected) render();
+      }
+    });
+  }
+
+  function sendRefreshState(state, video, fpsInfo, force) {
+    if (!displayBridgeAvailable()) return;
+    const now = Date.now();
+    const fps = fpsInfo ? fpsInfo.fps : 0;
+    const unchanged = state === refreshLastState && (state !== 'playing' || (Math.abs(fps - refreshLastFps) < 0.05 && now - refreshLastSentAt < 4000));
+    if (!force && unchanged) return;
+    if (!force && state === 'ended' && !refreshLastState) return;
+    refreshLastState = state === 'ended' ? '' : state;
+    refreshLastSentAt = now;
+    refreshLastFps = fps;
+    const b = browserName() || 'chrome';
+    const fs = video ? isFullscreenVideo(video) : false;
+    const muted = video ? Boolean(video.muted || video.volume === 0) : false;
+    const area = video ? visibleArea(video) : 0;
+    const payload = {
+      playerId: refreshPlayerId,
+      browser: b,
+      state,
+      fps,
+      exactMeta: Boolean(fpsInfo && fpsInfo.exactMeta),
+      fullscreen: fs,
+      muted,
+      interacted: refreshInteracted,
+      area,
+      window: windowMetrics(),
+    };
+    displayCall('POST', '/display/report', payload, (res) => {
+      if (res && res.ok && res.data && res.data.ok && (res.data.action === 'switched' || res.data.action === 'restored' || res.data.action === 'keep' || res.data.action === 'disabled')) {
+        pullDisplayStatus(true);
+      }
+    });
+  }
+
+  function tickRefreshMatch(force) {
+    if (refreshDisabled) return;
+    const video = refreshCandidateVideo();
+    if (!displayBridgeAvailable()) {
+      if (video && !video.paused && !video.ended) ensureChromeDisplayBridge(() => tickRefreshMatch(true));
+      return;
+    }
+    if (!video) {
+      if (rfVideo) detachRfVideo();
+      if (refreshLastState) sendRefreshState('ended', null, null, true);
+      return;
+    }
+    const fs = isFullscreenVideo(video);
+    const muted = Boolean(video.muted || video.volume === 0);
+    const nonUnitRate = Math.abs((video.playbackRate || 1) - 1) > 0.001;
+    // Skip muted inline previews/GIFs unless fullscreen or user interacted with a >=60s / live video.
+    const mutedPreview = muted && !fs && !(refreshInteracted && (!Number.isFinite(video.duration) || video.duration >= 60));
+
+    if (video.ended || nonUnitRate || mutedPreview) {
+      if (rfVideo === video) detachRfVideo();
+      if (refreshLastState) sendRefreshState('ended', video, null, true);
+      return;
+    }
+
+    if (video.paused) {
+      if (refreshLastState === 'playing' || refreshLastState === 'paused') {
+        sendRefreshState('paused', video, null, force || refreshLastState === 'playing');
+      }
+      return;
+    }
+
+    attachRfVideo(video);
+    const fpsInfo = detectVideoFps(video);
+    if (!fpsInfo || !(fpsInfo.fps > 0)) return;
+    sendRefreshState('playing', video, fpsInfo, force);
+  }
+
+  function formatRefreshHz(hz) {
+    if (!Number.isFinite(hz) || hz <= 0) return '';
+    return Math.abs(hz - Math.round(hz)) < 0.02 ? String(Math.round(hz)) : hz.toFixed(2).replace(/0$/, '');
+  }
+
   // What is drawn over the video or applied to it, read from the page's layout: effects (filter, opacity, blend) on the
   // video and the elements holding it, and visible elements later in the page (or raised above it) that cover part of it.
   // Page order is a stand-in for stacking order, and closed shadow roots and the browser's own compositing can't be seen.
@@ -1513,6 +1813,28 @@
     const low = Number.isFinite(video.duration) && !video.paused && m.playingFor > 10 && ahead < 3 && !(video.duration - video.currentTime < 5);
     playbackRows.push(['Buffered', Math.round(ahead) + ' s ahead', ...(low ? (early ? ['note', 'low; still filling'] : ['unusual', 'low; may stall']) : ['normal', ''])]);
     playbackRows.push(['Source', sourceKind(video), '', '']);
+    if (refreshStatus && refreshStatus.ok && refreshStatus.config) {
+      const cfgR = refreshStatus.config;
+      const dInfo = refreshStatus.display || (refreshStatus.displays && refreshStatus.displays[0]) || null;
+      let val = cfgR.enabled ? 'On' : 'Paused';
+      let why = '';
+      if (dInfo) {
+        const cur = formatRefreshHz(dInfo.currentHz);
+        if (!cfgR.enabled) {
+          why = dInfo.shortName + ' at ' + cur + ' Hz';
+        } else if (dInfo.managed && dInfo.appliedHz) {
+          val = 'Matched · ' + formatRefreshHz(dInfo.appliedHz) + ' Hz';
+          why = dInfo.shortName + (dInfo.matchedFps ? ' for ' + dInfo.matchedFps : '') + (dInfo.originalHz ? ' (was ' + formatRefreshHz(dInfo.originalHz) + ' Hz)' : '');
+        } else if (dInfo.lastEvent && dInfo.lastEvent.kind === 'keep') {
+          val = 'On · ' + cur + ' Hz kept';
+          why = dInfo.shortName + ' · ' + dInfo.lastEvent.reason;
+        } else {
+          why = dInfo.shortName + ' at ' + cur + ' Hz';
+        }
+        if (dInfo.edrWarning) why += ' · ' + dInfo.edrWarning;
+      }
+      playbackRows.push(['Auto refresh', val, '', why, 'sqh-refresh-row']);
+    }
 
     // ---- three scorecard rows (Picture, Sound, Playback)
     const pcPic = svc && svc.pc && svc.pc.picture;
@@ -2449,6 +2771,7 @@
     .watch{margin-top:14px;padding-top:12px;border-top:1px solid #454b54}.watch a{color:#9cc3f5;display:inline-block;margin-top:4px;font-weight:600}.watch,.watch *{pointer-events:auto}.watch .note{cursor:auto}.watch a{cursor:pointer}
     .more{border-top:1px solid #454b54;margin-top:6px;padding-top:4px}summary{min-height:36px;display:list-item;align-content:center;font-size:12px;font-weight:600;color:#bfc4cc;list-style-position:inside}summary::marker{color:#a6adb8}
     .det{padding-top:4px}.sec{font-size:13px;font-weight:600;color:#f4f5f7;margin:14px 0 5px}.row{display:grid;grid-template-columns:76px minmax(0,1fr);gap:12px;padding:4px 0}.k{font-size:12px;color:#bfc4cc}.v{overflow-wrap:anywhere;min-width:0}.why{display:block;color:#a6adb8;font-size:11.5px;margin-top:2px}.j{display:none}.quiet{font-size:11.5px;color:#a6adb8;margin-top:12px}.quiet div+div{margin-top:5px}.quiet b{color:#bfc4cc;font-weight:600}.f{font-size:11px;color:#a6adb8;margin-top:14px}.measured{margin-top:4px}.measured .t{margin-top:0;line-height:1.15}.measured .chart,.measured svg{display:block;width:100%;max-width:300px;height:56px}.measured .note{min-height:1.15em;margin-top:2px}.measured + .grade-area{margin-top:4px}.row.room .v{min-height:3.4em}
+    .rf-ctl{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}.rf-btn{appearance:none;-webkit-appearance:none;background:#262a31;color:#f4f5f7;border:1px solid #454b54;border-radius:6px;padding:3px 8px;font:600 11.5px/1.3 "Avenir Next",system-ui,sans-serif;cursor:pointer}.rf-btn:hover{background:#313740}
     @media(prefers-reduced-motion:reduce){.pill{transition:none}}
   `;
 
@@ -2481,7 +2804,17 @@
   }
 
   function detHtml(r) {
-    const row = ([k, v, lv, why, cls]) => '<div class="row' + (cls ? ' ' + escHtml(cls) : '') + '"><div class="k">' + escHtml(k) + '</div><div class="v">' + escHtml(v) + (why ? '<span class="why">' + escHtml(why) + '</span>' : '') + '</div></div>';
+    const rfActions = () => {
+      if (!refreshStatus || !refreshStatus.ok || !refreshStatus.config) return '';
+      const on = Boolean(refreshStatus.config.enabled);
+      const dInfo = refreshStatus.display || (refreshStatus.displays && refreshStatus.displays[0]) || null;
+      const canRestore = Boolean(dInfo && dInfo.managed && dInfo.originalHz);
+      return '<div class="rf-ctl">'
+        + '<button type="button" class="rf-btn" data-sqh-refresh="toggle">' + (on ? 'Pause auto' : 'Resume auto') + '</button>'
+        + (canRestore ? '<button type="button" class="rf-btn" data-sqh-refresh="restore">Restore ' + escHtml(formatRefreshHz(dInfo.originalHz)) + ' Hz</button>' : '')
+        + '</div>';
+    };
+    const row = ([k, v, lv, why, cls]) => '<div class="row' + (cls ? ' ' + escHtml(cls) : '') + '"><div class="k">' + escHtml(k) + '</div><div class="v">' + escHtml(v) + (why ? '<span class="why">' + escHtml(why) + '</span>' : '') + (cls === 'sqh-refresh-row' ? rfActions() : '') + '</div></div>';
     const sections = (r.sections || []).map(s => ({ ...s, rows: (s.rows || []).filter(x => x[1] && !['not reported', 'measuring…', '—'].includes(x[1])) })).filter(s => s.rows.length).map(s => '<div class="sec">' + escHtml(s.name) + '</div>' + s.rows.map(row).join('')).join('');
     const context = r.quiet && r.quiet.length ? '<div class="quiet">' + r.quiet.map(([k,v]) => '<div><b>' + escHtml(k) + '</b> ' + escHtml(v) + '</div>').join('') + '</div>' : '';
     return sections + context + '<div class="f">Control+Shift+H opens and closes this panel.</div>';
@@ -2496,9 +2829,46 @@
       '<button class="pill" type="button" aria-expanded="false" aria-controls="p"><span class="pv"><span class="dot"></span><span class="pt"></span></span></button>' +
       '<div class="p" id="p" hidden><div class="head"></div><details class="more"><summary>Technical details</summary><div class="det"></div></details></div>';
     // The disclosure itself is never rebuilt; focus remains on the same summary.
-    root.querySelector('details').addEventListener('toggle', () => {
+    const details = root.querySelector('details');
+    const summary = root.querySelector('summary');
+    // Keep HUD pointer/key interactions inside the shadow root so host-page
+    // document/body handlers (e.g. players calling preventDefault() on bubbled
+    // click/keydown) cannot block <summary>, links, or buttons or hijack playback.
+    for (const ev of ['dblclick', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'touchstart', 'touchend', 'contextmenu']) {
+      root.addEventListener(ev, (e) => e.stopPropagation());
+    }
+    for (const ev of ['keydown', 'keyup', 'keypress']) {
+      root.addEventListener(ev, (e) => {
+        if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar' || e.key === 'Tab')) {
+          e.stopPropagation();
+        }
+      });
+    }
+    // Fallback if a page calls preventDefault() in capture phase on window/document.
+    summary.addEventListener('click', (e) => {
+      if (e.defaultPrevented) details.open = !details.open;
+    });
+    summary.addEventListener('keydown', (e) => {
+      if (!e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') && e.defaultPrevented) {
+        details.open = !details.open;
+      }
+    });
+    details.addEventListener('toggle', () => {
       const p = root.querySelector('.p');
       p.classList.toggle('scrollable', p.scrollHeight > p.clientHeight);
+      if (details.open) pullDisplayStatus(true);
+    });
+    root.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const btn = e.target && e.target.closest ? e.target.closest('button[data-sqh-refresh]') : null;
+      if (!btn) return;
+      const act = btn.getAttribute('data-sqh-refresh');
+      if (act === 'toggle') {
+        const curOn = Boolean(refreshStatus && refreshStatus.config && refreshStatus.config.enabled);
+        displayCall('POST', '/display/config', { enabled: !curOn }, () => pullDisplayStatus(true));
+      } else if (act === 'restore') {
+        displayCall('POST', '/display/restore', {}, () => pullDisplayStatus(true));
+      }
     });
     root.querySelector('.pill').addEventListener('click', (e) => {
       setPanel(!panelOpen);
@@ -2688,6 +3058,30 @@
   setInterval(probe, 2000);
   document.addEventListener('loadeddata', probe, true);
   document.addEventListener('playing', probe, true);
+  // Lightweight refresh-rate watcher across all eligible videos (Chrome extension + Safari userscript).
+  const markInteracted = () => { refreshInteracted = true; };
+  document.addEventListener('pointerdown', markInteracted, { capture: true, passive: true });
+  document.addEventListener('keydown', markInteracted, { capture: true, passive: true });
+  for (const ev of ['seeking', 'seeked', 'ratechange', 'emptied', 'loadstart']) {
+    document.addEventListener(ev, (e) => {
+      if (e.target && e.target.localName === 'video' && e.target === rfVideo) resetRfSamples();
+    }, true);
+  }
+  for (const ev of ['playing', 'pause', 'ended', 'ratechange', 'volumechange', 'webkitbeginfullscreen', 'webkitendfullscreen']) {
+    document.addEventListener(ev, (e) => {
+      if (e.target && e.target.localName === 'video') tickRefreshMatch(ev !== 'playing');
+    }, true);
+  }
+  document.addEventListener('fullscreenchange', () => tickRefreshMatch(true));
+  document.addEventListener('webkitfullscreenchange', () => tickRefreshMatch(true));
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && refreshLastState) sendRefreshState('ended', null, null, true);
+    else tickRefreshMatch(true);
+  });
+  window.addEventListener('pagehide', () => {
+    if (refreshLastState) sendRefreshState('ended', null, null, true);
+  });
+  setInterval(() => tickRefreshMatch(false), 1500);
   try { installPageHook(); } catch (e) {}
   if (!measureTimer) measureTimer = setInterval(measureTick, 250);
 })();

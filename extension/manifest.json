@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Stream Quality HUD",
-  "version": "1.13.1",
+  "version": "1.14.0",
   "description": "Shows current playback, streaming and disc data grades, and relevant playback issues. The corner pill names the size, codec and bitrate. Click it or press Control+Shift+H.",
   "icons": {
     "16": "icon16.png",
